@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
     /// Total logged + clocked seconds
     pub seconds: i64,
 }
@@ -81,7 +83,7 @@ impl State {
         }
     }
 
-    pub fn add_job(&mut self, name: &str) -> Result<(), String> {
+    pub fn add_job(&mut self, name: &str, description: Option<&str>) -> Result<(), String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Job name cannot be empty.".into());
@@ -89,13 +91,33 @@ impl State {
         if self.jobs.contains_key(trimmed) {
             return Err(format!("Job '{}' already exists.", trimmed));
         }
+        let desc = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         self.jobs.insert(
             trimmed.to_string(),
             Job {
                 name: trimmed.to_string(),
+                description: desc,
                 seconds: 0,
             },
         );
+        self.save()
+    }
+
+    pub fn set_job_description(&mut self, name: &str, description: &str) -> Result<(), String> {
+        let job = self
+            .jobs
+            .get_mut(name)
+            .ok_or_else(|| format!("Job '{}' not found.", name))?;
+        let trimmed = description.trim();
+        job.description = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
         self.save()
     }
 

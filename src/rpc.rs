@@ -170,6 +170,7 @@ impl DiscordRpcDaemon {
     pub fn update_active_presence(
         &mut self,
         job_name: &str,
+        description: Option<&str>,
         session_str: &str,
         job_total_str: &str,
         record_total_str: &str,
@@ -178,10 +179,14 @@ impl DiscordRpcDaemon {
             "Clocked in; spent {} on {} this session",
             session_str, job_name
         );
-        let state_line = format!(
+        let mut state_line = format!(
             "{} total on {}, {} on record",
             job_total_str, job_name, record_total_str
         );
+        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+            state_line.push_str(" • ");
+            state_line.push_str(desc);
+        }
         self.push_activity(details, state_line);
     }
 
@@ -246,8 +251,13 @@ pub fn run_daemon_worker() {
             if let Some(active) = &state.active {
                 let session_str = format_elegant(state.current_session_seconds());
                 let job_total_str = format_elegant(state.job_total_seconds(&active.job_name));
+                let description = state
+                    .jobs
+                    .get(&active.job_name)
+                    .and_then(|j| j.description.as_deref());
                 d.update_active_presence(
                     &active.job_name,
+                    description,
                     &session_str,
                     &job_total_str,
                     &total_str,
@@ -262,4 +272,3 @@ pub fn run_daemon_worker() {
 
     let _ = fs::remove_file(DiscordRpcDaemon::pid_path());
 }
-

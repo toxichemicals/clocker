@@ -45,6 +45,8 @@ impl MenuAction {
 pub enum InputMode {
     Normal,
     AddJob,
+    AddJobDescription { job_name: String },
+    EditDescription { job_name: String },
     LogHoursJobSelect,
     LogHoursValue { job_name: String },
     DeleteJobConfirm { job_name: String },
@@ -143,13 +145,15 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
             .iter()
             .enumerate()
             .map(|(i, name)| {
+                let job = &ui.state.jobs[*name];
                 let secs = ui.state.job_total_seconds(name);
                 let marker = if ui.state.active.as_ref().map(|a| &a.job_name) == Some(name) {
                     "▶ "
                 } else {
                     "  "
                 };
-                let style = if i == ui.job_idx {
+                let is_selected = i == ui.job_idx;
+                let row_style = if is_selected {
                     Style::default()
                         .fg(Color::Black)
                         .bg(Color::Green)
@@ -157,7 +161,25 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
                 } else {
                     Style::default()
                 };
-                ListItem::new(format!("{}{} ({})", marker, name, format_hms(secs))).style(style)
+                let sub_style = if is_selected {
+                    Style::default().fg(Color::Black).bg(Color::Green)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+
+                let mut lines = vec![Line::from(Span::styled(
+                    format!("{}{} ({})", marker, name, format_hms(secs)),
+                    row_style,
+                ))];
+
+                if let Some(desc) = &job.description {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {}", desc),
+                        sub_style,
+                    )));
+                }
+
+                ListItem::new(lines)
             })
             .collect()
     };
@@ -215,7 +237,7 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
 
     // Footer
     let footer = Paragraph::new(format!(
-        " {}   |   ↑/↓: menu  j/k: job  Enter: run  q: quit",
+        " {}   |   ↑/↓: menu  j/k: job  e: subtext  Enter: run  q: quit",
         ui.status_msg
     ))
     .block(Block::default().borders(Borders::ALL));
@@ -228,6 +250,18 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
             f,
             "Add Job",
             "Enter job name (e.g. Raye Linux):",
+            &ui.input_buf,
+        ),
+        InputMode::AddJobDescription { job_name } => draw_modal(
+            f,
+            "Description Subtext",
+            &format!("Optional subtext for '{}' (or Enter to skip):", job_name),
+            &ui.input_buf,
+        ),
+        InputMode::EditDescription { job_name } => draw_modal(
+            f,
+            "Edit Description Subtext",
+            &format!("New subtext for '{}' (blank clears it):", job_name),
             &ui.input_buf,
         ),
         InputMode::LogHoursJobSelect => draw_modal(
@@ -284,4 +318,3 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         ])
         .split(popup_layout[1])[1]
 }
-

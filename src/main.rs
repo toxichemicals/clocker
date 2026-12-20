@@ -113,6 +113,18 @@ fn main() -> io::Result<()> {
                                 job_idx = (job_idx + 1) % job_names.len();
                             }
                         }
+                        KeyCode::Char('e') => {
+                            if let Some(name) = job_names.get(job_idx).cloned() {
+                                input_buf = state
+                                    .jobs
+                                    .get(&name)
+                                    .and_then(|j| j.description.clone())
+                                    .unwrap_or_default();
+                                input_mode = InputMode::EditDescription { job_name: name };
+                            } else {
+                                status_msg = "No job selected.".into();
+                            }
+                        }
                         KeyCode::Enter => {
                             let selected_job = job_names.get(job_idx).cloned();
                             match MenuAction::ALL[menu_idx] {
@@ -198,10 +210,59 @@ fn main() -> io::Result<()> {
                         KeyCode::Char(c) => input_buf.push(c),
                         KeyCode::Enter => {
                             let name = input_buf.trim().to_string();
-                            match state.add_job(&name) {
-                                Ok(()) => status_msg = format!("Added job '{}'.", name),
+                            if name.is_empty() {
+                                status_msg = "Job name cannot be empty.".into();
+                                input_mode = InputMode::Normal;
+                            } else {
+                                input_buf.clear();
+                                input_mode = InputMode::AddJobDescription { job_name: name };
+                            }
+                        }
+                        _ => {}
+                    },
+
+                    InputMode::AddJobDescription { job_name } => match key.code {
+                        KeyCode::Esc => {
+                            match state.add_job(&job_name, None) {
+                                Ok(()) => status_msg = format!("Added job '{}'.", job_name),
                                 Err(e) => status_msg = e,
                             }
+                            input_buf.clear();
+                            input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Backspace => {
+                            input_buf.pop();
+                        }
+                        KeyCode::Char(c) => input_buf.push(c),
+                        KeyCode::Enter => {
+                            let desc = input_buf.clone();
+                            match state.add_job(&job_name, Some(&desc)) {
+                                Ok(()) => status_msg = format!("Added job '{}'.", job_name),
+                                Err(e) => status_msg = e,
+                            }
+                            input_buf.clear();
+                            input_mode = InputMode::Normal;
+                        }
+                        _ => {}
+                    },
+
+                    InputMode::EditDescription { job_name } => match key.code {
+                        KeyCode::Esc => {
+                            input_buf.clear();
+                            input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Backspace => {
+                            input_buf.pop();
+                        }
+                        KeyCode::Char(c) => input_buf.push(c),
+                        KeyCode::Enter => {
+                            match state.set_job_description(&job_name, &input_buf) {
+                                Ok(()) => {
+                                    status_msg = format!("Updated subtext for '{}'.", job_name)
+                                }
+                                Err(e) => status_msg = e,
+                            }
+                            input_buf.clear();
                             input_mode = InputMode::Normal;
                         }
                         _ => {}
@@ -257,4 +318,3 @@ fn main() -> io::Result<()> {
     stdout().execute(LeaveAlternateScreen)?;
     Ok(())
 }
-
