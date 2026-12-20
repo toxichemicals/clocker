@@ -83,7 +83,7 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
     };
     let daemon_str = if ui.state.daemon_enabled {
         if ui.rpc_connected {
-            "RPC: ON (connected)"
+            "RPC: ON (bg)"
         } else {
             "RPC: ON (waiting)"
         }
@@ -167,6 +167,7 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
 
     // Right pane: Summary or live info
     let total_secs = ui.state.total_recorded_seconds();
+    let total_elegant = format_elegant(total_secs);
     let mut lines = vec![
         Line::from(Span::styled(
             "Summary",
@@ -189,12 +190,14 @@ pub fn draw(f: &mut Frame, ui: &AppUi<'_>) {
         total_secs as f64 / 3600.0,
         format_hms(total_secs)
     )));
-    lines.push(Line::from(format!(
-        "  Elegant:           {}",
-        format_elegant(total_secs)
-    )));
+    lines.push(Line::from(format!("  Elegant:           {}", total_elegant)));
     lines.push(Line::from(""));
-    if let Some(err) = ui.rpc_last_err {
+    if ui.state.active.is_none() && ui.state.daemon_enabled {
+        lines.push(Line::from(Span::styled(
+            format!("RPC preview: Not clocking hours; total all-time is {}", total_elegant),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if let Some(err) = ui.rpc_last_err {
         lines.push(Line::from(Span::styled(
             format!("RPC note: {}", err),
             Style::default().fg(Color::DarkGray),

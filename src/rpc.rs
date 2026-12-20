@@ -1,8 +1,15 @@
-use serde_json::json;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use crate::elegant::format_elegant;
+use crate::state::State;
+use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
+
+pub const DEFAULT_DISCORD_APP_ID: &str = "1584042736053395508";
+pub const CLOCKER_REPO_URL: &str = "https://github.com/toxichemicals/clocker.git";
 
 #[derive(Debug, Clone)]
 pub struct RpcStatus {
@@ -14,17 +21,21 @@ pub struct RpcStatus {
 
 pub struct DiscordRpcDaemon {
     app_id: String,
-    stream: Option<UnixStream>,
-    handshaked: bool,
+    client: Option<DiscordIpcClient>,
     pub status: RpcStatus,
 }
 
 impl DiscordRpcDaemon {
     pub fn new(app_id: String) -> Self {
+        let resolved_id = if app_id.trim().is_empty() || app_id == "1234567890123456789" {
+            DEFAULT_DISCORD_APP_ID.to_string()
+        } else {
+            app_id
+        };
+
         Self {
-            app_id,
-            stream: None,
-            handshaked: false,
+            app_id: resolved_id,
+            client: None,
             status: RpcStatus {
                 connected: false,
                 details: String::new(),
@@ -34,98 +45,221 @@ impl DiscordRpcDaemon {
         }
     }
 
-    fn ipc_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            for i in 0..10 {
-                paths.push(PathBuf::from(format!("{}/discord-ipc-{}", runtime, i)));
+    pub fn pid_path() -> PathBuf {
+        State::path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("daemon.pid")
+    }
+
+    pub fn log_path() -> PathBuf {
+        State::path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("daemon.log")
+    }
+
+    pub fn read_pid() -> Option<u32> {
+        let raw = fs::read_to_string(Self::pid_path()).ok()?;
+        raw.trim().parse::<u32>().ok()
+    }
+
+    pub fn is_running() -> bool {
+        let Some(pid) = Self::read_pid() else {
+            return false;
+        };
+        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+    }
+
+    pub fn spawn_detached() -> Result<u32, String> {
+        if let Some(pid) = Self::read_pid() {
+            if Self::is_running() {
+                return Ok(pid);
+            }
+            let _ = fs::remove_file(Self::pid_path());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--daemon-worker")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id();
+        if let Some(parent) = Self::pid_path().parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(Self::pid_path(), pid.to_string()).map_err(|e| e.to_string())?;
+        Ok(pid)
+    }
+
+    pub fn stop_detached() -> Result<(), String> {
+        if let Some(pid) = Self::read_pid() {
+            let status = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(Self::pid_path());
+            if !status.success() && Self::is_running() {
+                return Err(format!("Failed to stop daemon PID {}", pid));
             }
         }
-        for i in 0..10 {
-            paths.push(PathBuf::from(format!("/tmp/discord-ipc-{}", i)));
-        }
-        paths
+        Ok(())
     }
 
-    fn write_frame(stream: &mut UnixStream, opcode: u32, payload: &str) -> Result<(), String> {
-        let bytes = payload.as_bytes();
-        let len = bytes.len() as u32;
-        let mut buf = Vec::with_capacity(8 + bytes.len());
-        buf.extend_from_slice(&opcode.to_le_bytes());
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(bytes);
-        stream.write_all(&buf).map_err(|e| e.to_string())
+    fn connect(&mut self) -> Result<(), String> {
+        if self.client.is_none() {
+            let mut client = DiscordIpcClient::new(&self.app_id);
+            client.connect().map_err(|e| {
+                self.status.connected = false;
+                let msg = format!("IPC connect failed: {:?}", e);
+                self.status.last_error = Some(msg.clone());
+                msg
+            })?;
+            self.client = Some(client);
+        }
+
+        self.status.connected = true;
+        self.status.last_error = None;
+        Ok(())
     }
 
-    pub fn connect(&mut self) -> Result<(), String> {
-        if self.stream.is_some() && self.handshaked {
-            return Ok(());
+    pub fn push_activity(&mut self, details: String, state_line: String) {
+        self.status.details = details.clone();
+        self.status.state_line = state_line.clone();
+
+        if let Err(e) = self.connect() {
+            log_daemon(&e);
+            return;
         }
-        for p in Self::ipc_paths() {
-            if let Ok(mut stream) = UnixStream::connect(&p) {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                let handshake = json!({ "v": 1, "client_id": self.app_id }).to_string();
-                Self::write_frame(&mut stream, 0, &handshake)?;
-                let mut tmp = [0u8; 256];
-                let _ = stream.read(&mut tmp);
-                self.stream = Some(stream);
-                self.handshaked = true;
-                self.status.connected = true;
-                self.status.last_error = None;
-                return Ok(());
-            }
+
+        let buttons = vec![activity::Button::new("Clocker Repo", CLOCKER_REPO_URL)];
+        let payload = activity::Activity::new()
+            .details(&details)
+            .state(&state_line)
+            .buttons(buttons);
+
+        let result = if let Some(client) = self.client.as_mut() {
+            client.set_activity(payload).map_err(|e| format!("{:?}", e))
+        } else {
+            Err("IPC client missing".to_string())
+        };
+
+        if let Err(err) = result {
+            let _ = self.disconnect();
+            self.status.last_error = Some(err.clone());
+            log_daemon(&format!("set_activity failed: {}", err));
+        } else {
+            self.status.connected = true;
+            self.status.last_error = None;
         }
-        self.status.connected = false;
-        let err = "Discord IPC socket not found (is Discord running?)".to_string();
-        self.status.last_error = Some(err.clone());
-        Err(err)
     }
 
-    pub fn update_presence(
+    pub fn update_active_presence(
         &mut self,
         job_name: &str,
         session_str: &str,
         job_total_str: &str,
         record_total_str: &str,
     ) {
-        let details = format!("Clocked in; spent {} on {} this session", session_str, job_name);
-        let state_line = format!("{} total on {}, {} on record", job_total_str, job_name, record_total_str);
-        self.status.details = details.clone();
-        self.status.state_line = state_line.clone();
+        let details = format!(
+            "Clocked in; spent {} on {} this session",
+            session_str, job_name
+        );
+        let state_line = format!(
+            "{} total on {}, {} on record",
+            job_total_str, job_name, record_total_str
+        );
+        self.push_activity(details, state_line);
+    }
 
-        if let Err(e) = self.connect() {
-            self.status.last_error = Some(e);
-            return;
-        }
-
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": std::process::id(),
-                "activity": {
-                    "details": details,
-                    "state": state_line,
-                }
-            },
-            "nonce": format!("clocker-{}", chrono::Utc::now().timestamp_millis())
-        })
-        .to_string();
-
-        if let Some(stream) = self.stream.as_mut() {
-            if let Err(e) = Self::write_frame(stream, 1, &payload) {
-                self.stream = None;
-                self.handshaked = false;
-                self.status.connected = false;
-                self.status.last_error = Some(e);
-            }
-        }
+    pub fn update_idle_presence(&mut self, all_time_str: &str) {
+        let details = format!("Not clocking hours; total all-time is {}", all_time_str);
+        let state_line = "Idle".to_string();
+        self.push_activity(details, state_line);
     }
 
     pub fn disconnect(&mut self) {
-        self.stream = None;
-        self.handshaked = false;
+        if let Some(mut client) = self.client.take() {
+            let _ = client.clear_activity();
+            let _ = client.close();
+        }
         self.status.connected = false;
     }
+}
+
+fn log_daemon(msg: &str) {
+    if let Some(parent) = DiscordRpcDaemon::log_path().parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(DiscordRpcDaemon::log_path())
+    {
+        let _ = writeln!(f, "[{}] {}", chrono::Local::now().to_rfc3339(), msg);
+    }
+}
+
+pub fn run_daemon_worker() {
+    let mut current_app_id = String::new();
+    let mut rpc: Option<DiscordRpcDaemon> = None;
+
+    loop {
+        let state = State::load();
+        if !state.daemon_enabled {
+            if let Some(mut d) = rpc.take() {
+                d.disconnect();
+            }
+            break;
+        }
+
+        let effective_id =
+            if state.discord_app_id.trim().is_empty() || state.discord_app_id == "1234567890123456789" {
+                DEFAULT_DISCORD_APP_ID.to_string()
+            } else {
+                state.discord_app_id.clone()
+            };
+
+        if rpc.is_none() || current_app_id != effective_id {
+            if let Some(mut old) = rpc.take() {
+                old.disconnect();
+            }
+            current_app_id = effective_id.clone();
+            rpc = Some(DiscordRpcDaemon::new(current_app_id.clone()));
+        }
+
+        let total_str = format_elegant(state.total_recorded_seconds());
+        if let Some(d) = rpc.as_mut() {
+            if let Some(active) = &state.active {
+                let session_str = format_elegant(state.current_session_seconds());
+                let job_total_str = format_elegant(state.job_total_seconds(&active.job_name));
+                d.update_active_presence(
+                    &active.job_name,
+                    &session_str,
+                    &job_total_str,
+                    &total_str,
+                );
+            } else {
+                d.update_idle_presence(&total_str);
+            }
+        }
+
+        thread::sleep(Duration::from_secs(5));
+    }
+
+    let _ = fs::remove_file(DiscordRpcDaemon::pid_path());
 }
 

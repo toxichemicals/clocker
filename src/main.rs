@@ -4,20 +4,31 @@ mod state;
 mod ui;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::ExecutableCommand;
 use ratatui::Terminal;
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
 use crate::elegant::format_elegant;
-use crate::rpc::DiscordRpcDaemon;
+use crate::rpc::{run_daemon_worker, DiscordRpcDaemon};
 use crate::state::State;
 use crate::ui::{AppUi, InputMode, MenuAction};
 
 fn main() -> io::Result<()> {
+    if std::env::args().any(|a| a == "--daemon-worker") {
+        run_daemon_worker();
+        return Ok(());
+    }
+
     let mut state = State::load();
     let mut rpc = DiscordRpcDaemon::new(state.discord_app_id.clone());
+
+    if state.daemon_enabled && !DiscordRpcDaemon::is_running() {
+        let _ = DiscordRpcDaemon::spawn_detached();
+    }
 
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
@@ -38,15 +49,28 @@ fn main() -> io::Result<()> {
             job_idx = job_names.len() - 1;
         }
 
-        // Daemon RPC push every 5s when enabled and clocked in
+        let daemon_running = DiscordRpcDaemon::is_running();
+
+        // Keep TUI RPC status preview fresh even when detached daemon owns the socket.
         if state.daemon_enabled && last_rpc_tick.elapsed() >= Duration::from_secs(5) {
             last_rpc_tick = Instant::now();
+            let total_str = format_elegant(state.total_recorded_seconds());
             if let Some(active) = &state.active {
                 let session_str = format_elegant(state.current_session_seconds());
                 let job_total_str = format_elegant(state.job_total_seconds(&active.job_name));
-                let record_total_str = format_elegant(state.total_recorded_seconds());
-                rpc.update_presence(&active.job_name, &session_str, &job_total_str, &record_total_str);
+                rpc.status.details = format!(
+                    "Clocked in; spent {} on {} this session",
+                    session_str, active.job_name
+                );
+                rpc.status.state_line = format!(
+                    "{} total on {}, {} on record",
+                    job_total_str, active.job_name, total_str
+                );
+            } else {
+                rpc.status.details = format!("Not clocking hours; total all-time is {}", total_str);
+                rpc.status.state_line = "Idle".to_string();
             }
+            rpc.status.connected = daemon_running;
         }
 
         terminal.draw(|f| {
@@ -58,7 +82,7 @@ fn main() -> io::Result<()> {
                 input_mode: input_mode.clone(),
                 input_buf: input_buf.clone(),
                 status_msg: status_msg.clone(),
-                rpc_connected: rpc.status.connected,
+                rpc_connected: daemon_running,
                 rpc_last_err: rpc.status.last_error.as_deref(),
             };
             ui::draw(f, &app_ui);
@@ -143,11 +167,22 @@ fn main() -> io::Result<()> {
                                     state.daemon_enabled = !state.daemon_enabled;
                                     let _ = state.save();
                                     if state.daemon_enabled {
+                                        match DiscordRpcDaemon::spawn_detached() {
+                                            Ok(pid) => {
+                                                status_msg = format!(
+                                                    "Discord RPC daemon running in background (PID {}).",
+                                                    pid
+                                                );
+                                            }
+                                            Err(e) => status_msg = e,
+                                        }
                                         last_rpc_tick = Instant::now() - Duration::from_secs(20);
-                                        status_msg = "Discord RPC daemon ENABLED.".into();
                                     } else {
                                         rpc.disconnect();
-                                        status_msg = "Discord RPC daemon DISABLED.".into();
+                                        match DiscordRpcDaemon::stop_detached() {
+                                            Ok(()) => status_msg = "Discord RPC daemon stopped.".into(),
+                                            Err(e) => status_msg = e,
+                                        }
                                     }
                                 }
                             }
@@ -157,7 +192,9 @@ fn main() -> io::Result<()> {
 
                     InputMode::AddJob => match key.code {
                         KeyCode::Esc => input_mode = InputMode::Normal,
-                        KeyCode::Backspace => { input_buf.pop(); }
+                        KeyCode::Backspace => {
+                            input_buf.pop();
+                        }
                         KeyCode::Char(c) => input_buf.push(c),
                         KeyCode::Enter => {
                             let name = input_buf.trim().to_string();
@@ -172,24 +209,27 @@ fn main() -> io::Result<()> {
 
                     InputMode::LogHoursValue { job_name } => match key.code {
                         KeyCode::Esc => input_mode = InputMode::Normal,
-                        KeyCode::Backspace => { input_buf.pop(); }
-                        KeyCode::Char(c) => input_buf.push(c),
-                        KeyCode::Enter => {
-                            match input_buf.trim().parse::<f64>() {
-                                Ok(hrs) => match state.log_hours(&job_name, hrs) {
-                                    Ok(()) => status_msg = format!("Logged {:+}h on '{}'.", hrs, job_name),
-                                    Err(e) => status_msg = e,
-                                },
-                                Err(_) => status_msg = "Enter a valid number (e.g. 12).".into(),
-                            }
-                            input_mode = InputMode::Normal;
+                        KeyCode::Backspace => {
+                            input_buf.pop();
                         }
+                        KeyCode::Char(c) => input_buf.push(c),
+                        KeyCode::Enter => match input_buf.trim().parse::<f64>() {
+                            Ok(hrs) => match state.log_hours(&job_name, hrs) {
+                                Ok(()) => {
+                                    status_msg = format!("Logged {:+}h on '{}'.", hrs, job_name)
+                                }
+                                Err(e) => status_msg = e,
+                            },
+                            Err(_) => status_msg = "Enter a valid number (e.g. 12).".into(),
+                        },
                         _ => {}
                     },
 
                     InputMode::DeleteJobConfirm { job_name } => match key.code {
                         KeyCode::Esc => input_mode = InputMode::Normal,
-                        KeyCode::Backspace => { input_buf.pop(); }
+                        KeyCode::Backspace => {
+                            input_buf.pop();
+                        }
                         KeyCode::Char(c) => input_buf.push(c),
                         KeyCode::Enter => {
                             if input_buf.trim() == "DELETE" {
